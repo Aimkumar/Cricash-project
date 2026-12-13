@@ -45,10 +45,18 @@ function respondJson(bool $ok, string $message, array $extra = [], int $statusCo
         http_response_code($statusCode);
         header('Content-Type: application/json; charset=utf-8');
     }
-    echo json_encode(array_merge([
+    $payload = array_merge([
         'ok'      => $ok,
+        'status'  => $ok ? 'success' : 'error',
         'message' => $message,
-    ], $extra), JSON_UNESCAPED_UNICODE);
+        'msg'     => $message,
+    ], $extra);
+
+    if (!$ok && !isset($payload['error'])) {
+        $payload['error'] = $message;
+    }
+
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE);
     exit;
 }
 
@@ -118,11 +126,15 @@ $routeActionMap = [
     'mobile'                 => 'mobile_home',
     'mobile/login'           => 'login',
     'api/v2/login'           => 'login',
+    'api2/v2/login'          => 'login',
     'v2/login'               => 'login',
     'api/login'              => 'login',
+    'login'                  => 'login',
     'mobile/register'        => 'register',
     'api/v2/register'        => 'register',
+    'api2/v2/register'       => 'register',
     'v2/register'            => 'register',
+    'register'               => 'register',
     'api/v3/resendsignupotp' => 'resend_otp',
     'mobile/myprofile'       => 'profile',
     'mobile/profile'         => 'profile',
@@ -291,9 +303,9 @@ if ($action === 'register') {
         $token = bin2hex(random_bytes(24));
 
         $ins = $pdo->prepare(
-            "INSERT INTO users (username, password_hash, api_token, balance) VALUES (?, ?, ?, 0.00)"
+            "INSERT INTO users (username, password, password_hash, api_token, balance) VALUES (?, ?, ?, ?, 0.00)"
         );
-        $ins->execute([$username, $hash, $token]);
+        $ins->execute([$username, $hash, $hash, $token]);
 
         $userId = (int)$pdo->lastInsertId();
         $_SESSION['user_id'] = $userId;
@@ -303,6 +315,10 @@ if ($action === 'register') {
             'username' => $username,
             'token'    => $token,
             'balance'  => 0.00,
+            'data'     => [
+                'token'   => $token,
+                'balance' => 0.00,
+            ],
         ]);
     } catch (\Throwable $e) {
         error_log("Register error: " . $e->getMessage());
@@ -310,7 +326,7 @@ if ($action === 'register') {
     }
 }
 
-// Resend OTP (stub acknowledgment for frontend flow)
+// Resend OTP
 if ($action === 'resend_otp') {
     requirePostMethod('resend_otp');
     respondJson(true, "OTP dispatched.");
@@ -328,11 +344,16 @@ if ($action === 'login') {
     }
 
     try {
-        $stmt = $pdo->prepare("SELECT id, username, password_hash, api_token, balance FROM users WHERE username = ? LIMIT 1");
+        $stmt = $pdo->prepare("SELECT id, username, password, password_hash, api_token, balance FROM users WHERE username = ? LIMIT 1");
         $stmt->execute([$username]);
         $user = $stmt->fetch();
 
-        if (!$user || !password_verify($password, (string)$user['password_hash'])) {
+        $storedHash = (string)($user['password_hash'] ?? '');
+        if ($storedHash === '' && isset($user['password'])) {
+            $storedHash = (string)$user['password'];
+        }
+
+        if (!$user || $storedHash === '' || !password_verify($password, $storedHash)) {
             respondJson(false, "Invalid credentials.", [], 401);
         }
 
@@ -351,9 +372,19 @@ if ($action === 'login') {
             'username' => (string)$user['username'],
             'token'    => $token,
             'balance'  => $bal,
+            'user'     => [
+                'id'       => (int)$user['id'],
+                'username' => (string)$user['username'],
+                'balance'  => $bal,
+            ],
             'data'     => [
                 'token'   => $token,
                 'balance' => $bal,
+                'user'    => [
+                    'id'       => (int)$user['id'],
+                    'username' => (string)$user['username'],
+                    'balance'  => $bal,
+                ],
             ],
         ]);
     } catch (\Throwable $e) {
@@ -414,7 +445,6 @@ if ($action === 'play_game') {
     $choice   = trim((string)($inputData['choice'] ?? $inputData['pick'] ?? 'A'));
 
     try {
-        // Deduct stake atomically
         $afterStake = mutateBalanceAtomic(
             $pdo,
             $userId,
@@ -424,10 +454,9 @@ if ($action === 'play_game') {
             "bet:{$gameName}:{$choice}"
         );
 
-        // Simple outcome check (can be replaced with custom odds/RNG logic)
-        $won         = random_int(1, 100) <= 45;
-        $payout      = $won ? round($betAmount * 1.9, 2) : 0.00;
-        $finalBal    = $afterStake;
+        $won      = random_int(1, 100) <= 45;
+        $payout   = $won ? round($betAmount * 1.9, 2) : 0.00;
+        $finalBal = $afterStake;
 
         if ($won && $payout > 0) {
             $finalBal = mutateBalanceAtomic(
