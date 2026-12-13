@@ -13,38 +13,42 @@ if (PHP_VERSION_ID >= 70300) {
         'samesite' => $isHttps ? 'None' : 'Lax',
     ]);
 }
-session_start();
+if (session_status() !== PHP_SESSION_ACTIVE) {
+    session_start();
+}
 
 // ============================================================================
 // 1. TRANSPORT & SECURITY LAYER (CORS, JSON Headers, Safe Error Handling)
 // ============================================================================
 $allowedOriginsEnv = trim((string)(getenv('ALLOWED_ORIGINS') ?: ''));
 $allowedOrigins    = $allowedOriginsEnv !== ''
-    ? array_map('trim', explode(',', $allowedOriginsEnv))
+    ? array_values(array_filter(array_map('trim', explode(',', $allowedOriginsEnv)), static fn($v) => $v !== ''))
     : [
+        'https://cricash-frontend.onrender.com',
         'https://cricash24.com',
     ];
 
-$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+$origin = trim((string)($_SERVER['HTTP_ORIGIN'] ?? ''));
 if ($origin !== '' && in_array($origin, $allowedOrigins, true)) {
     header("Access-Control-Allow-Origin: " . $origin);
     header("Access-Control-Allow-Credentials: true");
 }
 
-header("Access-Control-Allow-Methods: GET, POST, OPTIONS");
+header("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS");
 header("Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-CSRF-Token");
 header("Vary: Origin");
 
-if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
+if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'OPTIONS') {
     http_response_code(204);
     exit;
 }
 
-function respondJson(bool $ok, string $message, array $extra = [], int $statusCode = 200): void {
+function respondJson(bool $ok, string $message, array $extra = [], int $statusCode = 200, string $code = ''): void {
     if (!headers_sent()) {
         http_response_code($statusCode);
         header('Content-Type: application/json; charset=utf-8');
     }
+
     $payload = array_merge([
         'ok'      => $ok,
         'status'  => $ok ? 'success' : 'error',
@@ -52,12 +56,20 @@ function respondJson(bool $ok, string $message, array $extra = [], int $statusCo
         'msg'     => $message,
     ], $extra);
 
+    if ($code !== '' && !isset($payload['code'])) {
+        $payload['code'] = $code;
+    }
+
     if (!$ok && !isset($payload['error'])) {
         $payload['error'] = $message;
     }
 
     echo json_encode($payload, JSON_UNESCAPED_UNICODE);
     exit;
+}
+
+function isDebugEnabled(): bool {
+    return strtolower(trim((string)(getenv('APP_DEBUG') ?: 'false'))) === 'true';
 }
 
 // Database Connection (TiDB Cloud + SSL/TLS)
@@ -85,9 +97,10 @@ try {
     $pdo = new PDO($dsn, $user, $pass, $options);
 } catch (\PDOException $e) {
     error_log("DB Connection Error: " . $e->getMessage());
-    $debugDb = strtolower((string)(getenv('APP_DEBUG') ?: 'false')) === 'true';
-    $errMsg  = $debugDb ? "Database connection failed: " . $e->getMessage() : "Database service unavailable.";
-    respondJson(false, $errMsg, [], 500);
+    $errMsg = isDebugEnabled()
+        ? "Database connection failed: " . $e->getMessage()
+        : "Database service unavailable.";
+    respondJson(false, $errMsg, [], 500, 'DB_CONNECTION_FAILED');
 }
 
 // ============================================================================
@@ -103,8 +116,6 @@ function normalizeRequest(array $get, array $post, string $rawBody, string $requ
 
     $path      = parse_url($requestUri, PHP_URL_PATH) ?: '/';
     $cleanPath = strtolower(trim($path, '/'));
-
-    // Agar script kisi subfolder (e.g. /api/index.php) mein ho toh leading index.php hatayein
     $cleanPath = preg_replace('#(^|/)index\.php$#i', '', $cleanPath);
     $cleanPath = trim((string)$cleanPath, '/');
 
@@ -121,76 +132,64 @@ function normalizeRequest(array $get, array $post, string $rawBody, string $requ
 }
 
 $routeActionMap = [
-    ''                       => 'status',
-    'api'                    => 'status',
-    'mobile'                 => 'mobile_home',
-    'mobile/login'           => 'login',
-    'api/v2/login'           => 'login',
-    'api2/v2/login'          => 'login',
-    'v2/login'               => 'login',
-    'api/login'              => 'login',
-    'login'                  => 'login',
-    'mobile/register'        => 'register',
-    'api/v2/register'        => 'register',
-    'api2/v2/register'       => 'register',
-    'v2/register'            => 'register',
-    'register'               => 'register',
-    'api/v3/resendsignupotp' => 'resend_otp',
-    'mobile/myprofile'       => 'profile',
-    'mobile/profile'         => 'profile',
-    'api/v2/profile'         => 'profile',
-    'getbalance'             => 'profile',
-    'api/getbalance'         => 'profile',
-    'getbetshistory'         => 'bets_history',
-    'api/getbetshistory'     => 'bets_history',
-    'mobile/games'           => 'games',
-    'mobile/cricket'         => 'games',
-    'mobile/bet'             => 'play_game',
-    'play'                   => 'play_game',
-    'api/play'               => 'play_game',
-    'deposit'                => 'deposit',
-    'api/deposit'            => 'deposit',
-    'withdraw'               => 'withdraw',
-    'api/withdraw'           => 'withdraw',
-    'transactions'           => 'transactions',
-    'api/transactions'       => 'transactions',
+    ''                      => 'status',
+    'api'                   => 'status',
+    'mobile'                => 'mobile_home',
+    'mobile/login'          => 'login',
+    'api/v2/login'          => 'login',
+    'api2/v2/login'         => 'login',
+    'v2/login'              => 'login',
+    'api/login'             => 'login',
+    'login'                 => 'login',
+    'api/v2/register'       => 'register',
+    'api2/v2/register'      => 'register',
+    'register'              => 'register',
+    'api/deposit'           => 'deposit',
+    'deposit'               => 'deposit',
+    'api/withdraw'          => 'withdraw',
+    'withdraw'              => 'withdraw',
+    'getbetshistory'        => 'bets_history',
+    'api/getbetshistory'    => 'bets_history',
+    'transactions'          => 'transactions',
+    'api/transactions'      => 'transactions',
 ];
 
-$rawInput   = (string)file_get_contents('php://input');
-$requestUri = (string)($_SERVER['REQUEST_URI'] ?? '/');
-$normalized = normalizeRequest($_GET, $_POST, $rawInput, $requestUri, $routeActionMap);
-$inputData  = $normalized['data'];
-$action     = $normalized['action'];
+$rawBody = file_get_contents('php://input');
+if (!is_string($rawBody)) {
+    $rawBody = '';
+}
+
+$normalized = normalizeRequest(
+    $_GET,
+    $_POST,
+    $rawBody,
+    (string)($_SERVER['REQUEST_URI'] ?? '/'),
+    $routeActionMap
+);
+
+$inputData = $normalized['data'];
+$action    = $normalized['action'];
 
 // ============================================================================
-// 3. HELPERS (Method Check, Bearer/Session Auth, Money Parsing, Atomic Wallet)
+// 3. AUTH, VALIDATION & LEDGER HELPERS
 // ============================================================================
 function requirePostMethod(string $actionName): void {
-    if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'POST') {
-        respondJson(false, "POST method required for '{$actionName}'.", [], 405);
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    if ($method !== 'POST') {
+        respondJson(false, "Method not allowed for {$actionName}.", [], 405, 'METHOD_NOT_ALLOWED');
     }
 }
 
-function extractBearerToken(array $inputData): string {
-    $authHeader = (string)(
-        $_SERVER['HTTP_AUTHORIZATION']
-        ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
-        ?? ''
-    );
-
-    if (preg_match('/Bearer\s+(\S+)/i', $authHeader, $matches)) {
-        return trim($matches[1]);
+function requireAuth(PDO $pdo, array $data): int {
+    $sessionUserId = (int)($_SESSION['user_id'] ?? 0);
+    if ($sessionUserId > 0) {
+        return $sessionUserId;
     }
 
-    return trim((string)($inputData['token'] ?? ''));
-}
-
-function requireAuth(PDO $pdo, array $inputData): int {
-    $token = extractBearerToken($inputData);
-
-    if ($token !== '') {
-        $stmt = $pdo->prepare("SELECT id FROM users WHERE api_token = ? LIMIT 1");
-        $stmt->execute([$token]);
+    $reqUserId = (int)($data['user_id'] ?? 0);
+    if ($reqUserId > 0) {
+        $stmt = $pdo->prepare("SELECT id FROM users WHERE id = ? LIMIT 1");
+        $stmt->execute([$reqUserId]);
         $row = $stmt->fetch();
         if ($row) {
             $_SESSION['user_id'] = (int)$row['id'];
@@ -198,66 +197,69 @@ function requireAuth(PDO $pdo, array $inputData): int {
         }
     }
 
-    if (!empty($_SESSION['user_id'])) {
-        return (int)$_SESSION['user_id'];
-    }
-
-    respondJson(false, "Unauthorized. Please log in again.", [], 401);
+    respondJson(false, "Authentication required.", [], 401, 'UNAUTHORIZED');
 }
 
 function parsePositiveMoney(array $data, array $keys): float {
     foreach ($keys as $key) {
-        if (isset($data[$key]) && is_numeric($data[$key])) {
-            $val = round((float)$data[$key], 2);
-            if ($val > 0) {
-                return $val;
-            }
+        if (!array_key_exists($key, $data)) {
+            continue;
+        }
+        $raw = trim((string)$data[$key]);
+        if ($raw === '' || !is_numeric($raw)) {
+            continue;
+        }
+        $amount = round((float)$raw, 2);
+        if ($amount > 0 && is_finite($amount)) {
+            return $amount;
         }
     }
     return 0.0;
 }
 
-/**
- * Atomic balance update inside a DB transaction.
- * $netDelta: positive for credit (deposit/win), negative for debit (withdraw/bet).
- * $ledgerAmount: positive amount recorded in transactions table.
- */
+class DomainExceptionWithCode extends \RuntimeException {
+    public string $errorCode;
+    public int $httpStatus;
+
+    public function __construct(string $message, string $errorCode = 'BAD_REQUEST', int $httpStatus = 400) {
+        parent::__construct($message);
+        $this->errorCode  = $errorCode;
+        $this->httpStatus = $httpStatus;
+    }
+}
+
 function mutateBalanceAtomic(
     PDO $pdo,
     int $userId,
-    float $netDelta,
-    float $ledgerAmount,
+    float $balanceDelta,
+    float $txAmount,
     string $txType,
     string $meta
 ): float {
-    if ($ledgerAmount <= 0) {
-        throw new \InvalidArgumentException("Invalid transaction amount.");
-    }
-
     $pdo->beginTransaction();
     try {
-        $stmt = $pdo->prepare("SELECT balance FROM users WHERE id = ? FOR UPDATE");
+        $stmt = $pdo->prepare("SELECT id, balance FROM users WHERE id = ? FOR UPDATE");
         $stmt->execute([$userId]);
         $user = $stmt->fetch();
 
         if (!$user) {
-            throw new \RuntimeException("User account not found.");
+            throw new DomainExceptionWithCode("User account not found.", 'USER_NOT_FOUND', 404);
         }
 
-        $currentBalance = round((float)$user['balance'], 2);
-        $newBalance     = round($currentBalance + $netDelta, 2);
+        $currentBalance = round((float)($user['balance'] ?? 0), 2);
+        $newBalance     = round($currentBalance + $balanceDelta, 2);
 
         if ($newBalance < 0) {
-            throw new \RuntimeException("Insufficient balance.");
+            throw new DomainExceptionWithCode("Insufficient balance.", 'INSUFFICIENT_BALANCE', 400);
         }
 
-        $upd = $pdo->prepare("UPDATE users SET balance = ? WHERE id = ?");
-        $upd->execute([$newBalance, $userId]);
+        $updateStmt = $pdo->prepare("UPDATE users SET balance = ? WHERE id = ?");
+        $updateStmt->execute([$newBalance, $userId]);
 
-        $ins = $pdo->prepare(
-            "INSERT INTO transactions (user_id, type, amount, balance_after, meta) VALUES (?, ?, ?, ?, ?)"
+        $txStmt = $pdo->prepare(
+            "INSERT INTO transactions (user_id, type, amount, balance_after, meta, created_at) VALUES (?, ?, ?, ?, ?, NOW())"
         );
-        $ins->execute([$userId, $txType, round($ledgerAmount, 2), $newBalance, $meta]);
+        $txStmt->execute([$userId, $txType, $txAmount, $newBalance, $meta]);
 
         $pdo->commit();
         return $newBalance;
@@ -270,229 +272,128 @@ function mutateBalanceAtomic(
 }
 
 // ============================================================================
-// 4. ACTION HANDLERS
+// 4. ROUTE HANDLERS
 // ============================================================================
-
-// Health / Status
-if ($action === '' || $action === 'status' || $action === 'mobile_home') {
+if ($action === 'status') {
     respondJson(true, "Cricash backend is online.", [
         'service' => 'cricash-backend',
-        'action'  => $action !== '' ? $action : 'status',
+        'action'  => 'status',
     ]);
 }
 
-// Register
-if ($action === 'register') {
-    requirePostMethod('register');
-
-    $username = trim((string)($inputData['username'] ?? $inputData['mobile'] ?? $inputData['phone'] ?? $inputData['email'] ?? ''));
-    $password = (string)($inputData['password'] ?? '');
-
-    if ($username === '' || strlen($password) < 4) {
-        respondJson(false, "Username/mobile and password (min 4 chars) are required.", [], 400);
-    }
-
-    try {
-        $chk = $pdo->prepare("SELECT id FROM users WHERE username = ? LIMIT 1");
-        $chk->execute([$username]);
-        if ($chk->fetch()) {
-            respondJson(false, "Account already exists.", [], 409);
-        }
-
-        $hash  = password_hash($password, PASSWORD_DEFAULT);
-        $token = bin2hex(random_bytes(24));
-
-        $ins = $pdo->prepare(
-            "INSERT INTO users (username, password, password_hash, api_token, balance) VALUES (?, ?, ?, ?, 0.00)"
-        );
-        $ins->execute([$username, $hash, $hash, $token]);
-
-        $userId = (int)$pdo->lastInsertId();
-        $_SESSION['user_id'] = $userId;
-
-        respondJson(true, "Registration successful.", [
-            'user_id'  => $userId,
-            'username' => $username,
-            'token'    => $token,
-            'balance'  => 0.00,
-            'data'     => [
-                'token'   => $token,
-                'balance' => 0.00,
-            ],
-        ]);
-    } catch (\Throwable $e) {
-        error_log("Register error: " . $e->getMessage());
-        respondJson(false, "Registration failed.", [], 500);
-    }
+if ($action === 'mobile_home') {
+    respondJson(true, "Mobile endpoint ready.", [
+        'service' => 'cricash-backend',
+        'action'  => 'mobile_home',
+    ]);
 }
 
-// Resend OTP
-if ($action === 'resend_otp') {
-    requirePostMethod('resend_otp');
-    respondJson(true, "OTP dispatched.");
-}
-
-// Login
 if ($action === 'login') {
     requirePostMethod('login');
 
-    $username = trim((string)($inputData['username'] ?? $inputData['mobile'] ?? $inputData['phone'] ?? $inputData['email'] ?? ''));
-    $password = (string)($inputData['password'] ?? '');
+    $identifier = trim((string)($inputData['username'] ?? $inputData['email'] ?? $inputData['phone'] ?? $inputData['user'] ?? ''));
+    $password   = (string)($inputData['password'] ?? '');
 
-    if ($username === '' || $password === '') {
-        respondJson(false, "Username and password are required.", [], 400);
+    if ($identifier === '' || $password === '') {
+        respondJson(false, "Username/email and password are required.", [], 400, 'MISSING_CREDENTIALS');
     }
 
     try {
-        $stmt = $pdo->prepare("SELECT id, username, password, password_hash, api_token, balance FROM users WHERE username = ? LIMIT 1");
-        $stmt->execute([$username]);
+        $stmt = $pdo->prepare(
+            "SELECT id, username, email, password_hash, balance FROM users WHERE username = ? OR email = ? LIMIT 1"
+        );
+        $stmt->execute([$identifier, $identifier]);
         $user = $stmt->fetch();
 
-        $storedHash = (string)($user['password_hash'] ?? '');
-        if ($storedHash === '' && isset($user['password'])) {
-            $storedHash = (string)$user['password'];
+        $hash = (string)($user['password_hash'] ?? '');
+        $validPassword = $user && $hash !== '' && password_verify($password, $hash);
+
+        if (!$validPassword) {
+            respondJson(false, "Invalid username or password.", [], 401, 'INVALID_CREDENTIALS');
         }
 
-        if (!$user || $storedHash === '' || !password_verify($password, $storedHash)) {
-            respondJson(false, "Invalid credentials.", [], 401);
-        }
+        session_regenerate_id(true);
+        $_SESSION['user_id']  = (int)$user['id'];
+        $_SESSION['username'] = (string)$user['username'];
 
-        $token = (string)($user['api_token'] ?? '');
-        if ($token === '') {
-            $token = bin2hex(random_bytes(24));
-            $upd = $pdo->prepare("UPDATE users SET api_token = ? WHERE id = ?");
-            $upd->execute([$token, (int)$user['id']]);
-        }
-
-        $_SESSION['user_id'] = (int)$user['id'];
-        $bal = round((float)$user['balance'], 2);
+        $balance = round((float)($user['balance'] ?? 0), 2);
 
         respondJson(true, "Login successful.", [
-            'user_id'  => (int)$user['id'],
-            'username' => (string)$user['username'],
-            'token'    => $token,
-            'balance'  => $bal,
-            'user'     => [
+            'user' => [
                 'id'       => (int)$user['id'],
                 'username' => (string)$user['username'],
-                'balance'  => $bal,
+                'email'    => (string)($user['email'] ?? ''),
+                'balance'  => $balance,
             ],
-            'data'     => [
-                'token'   => $token,
-                'balance' => $bal,
-                'user'    => [
-                    'id'       => (int)$user['id'],
-                    'username' => (string)$user['username'],
-                    'balance'  => $bal,
-                ],
-            ],
+            'balance' => $balance,
         ]);
     } catch (\Throwable $e) {
         error_log("Login error: " . $e->getMessage());
-        respondJson(false, "Login failed.", [], 500);
+        $msg = isDebugEnabled() ? "Login failed: " . $e->getMessage() : "Unable to process login right now.";
+        respondJson(false, $msg, [], 500, 'LOGIN_ERROR');
     }
 }
 
-// Profile & Balance (/getBalance -> action: profile)
-if ($action === 'profile') {
-    $userId = requireAuth($pdo, $inputData);
+if ($action === 'register') {
+    requirePostMethod('register');
+
+    $username = trim((string)($inputData['username'] ?? ''));
+    $email    = trim((string)($inputData['email'] ?? ''));
+    $password = (string)($inputData['password'] ?? '');
+
+    if ($username === '' || strlen($username) < 3 || strlen($username) > 40) {
+        respondJson(false, "Username must be between 3 and 40 characters.", [], 400, 'INVALID_USERNAME');
+    }
+
+    if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        respondJson(false, "Invalid email address.", [], 400, 'INVALID_EMAIL');
+    }
+
+    if (strlen($password) < 6) {
+        respondJson(false, "Password must be at least 6 characters.", [], 400, 'WEAK_PASSWORD');
+    }
 
     try {
-        $stmt = $pdo->prepare("SELECT id, username, balance FROM users WHERE id = ? LIMIT 1");
-        $stmt->execute([$userId]);
-        $user = $stmt->fetch();
-
-        if (!$user) {
-            respondJson(false, "User not found.", [], 404);
+        $checkStmt = $pdo->prepare("SELECT id FROM users WHERE username = ? OR (? <> '' AND email = ?) LIMIT 1");
+        $checkStmt->execute([$username, $email, $email]);
+        if ($checkStmt->fetch()) {
+            respondJson(false, "User with this username or email already exists.", [], 409, 'USER_EXISTS');
         }
 
-        $bal = round((float)$user['balance'], 2);
-        respondJson(true, "Profile fetched.", [
-            'user_id'  => (int)$user['id'],
-            'username' => (string)$user['username'],
-            'balance'  => $bal,
-            'data'     => [
-                'balance' => $bal,
-            ],
-        ]);
-    } catch (\Throwable $e) {
-        error_log("Profile fetch error: " . $e->getMessage());
-        respondJson(false, "Unable to fetch profile.", [], 500);
-    }
-}
-
-// Available Games
-if ($action === 'games') {
-    respondJson(true, "Games list fetched.", [
-        'games' => [
-            ['id' => 'cricket_quick', 'name' => 'Cricket Quick', 'min_bet' => 10, 'multiplier' => 1.9],
-            ['id' => 'toss_win',      'name' => 'Toss Winner',   'min_bet' => 10, 'multiplier' => 1.85],
-        ],
-    ]);
-}
-
-// Play Game / Place Bet (/play -> action: play_game)
-if ($action === 'play_game') {
-    requirePostMethod('play_game');
-    $userId = requireAuth($pdo, $inputData);
-
-    $betAmount = parsePositiveMoney($inputData, ['bet_amount', 'amount', 'stake']);
-    if ($betAmount < 10) {
-        respondJson(false, "Minimum bet amount is ₹10.", [], 400);
-    }
-
-    $gameName = trim((string)($inputData['game'] ?? $inputData['game_id'] ?? 'cricket_bet'));
-    $choice   = trim((string)($inputData['choice'] ?? $inputData['pick'] ?? 'A'));
-
-    try {
-        $afterStake = mutateBalanceAtomic(
-            $pdo,
-            $userId,
-            -$betAmount,
-            $betAmount,
-            'bet',
-            "bet:{$gameName}:{$choice}"
+        $passwordHash = password_hash($password, PASSWORD_DEFAULT);
+        $insertStmt   = $pdo->prepare(
+            "INSERT INTO users (username, email, password_hash, balance, created_at) VALUES (?, ?, ?, 0.00, NOW())"
         );
+        $insertStmt->execute([$username, $email !== '' ? $email : null, $passwordHash]);
 
-        $won      = random_int(1, 100) <= 45;
-        $payout   = $won ? round($betAmount * 1.9, 2) : 0.00;
-        $finalBal = $afterStake;
+        $newUserId = (int)$pdo->lastInsertId();
+        session_regenerate_id(true);
+        $_SESSION['user_id']  = $newUserId;
+        $_SESSION['username'] = $username;
 
-        if ($won && $payout > 0) {
-            $finalBal = mutateBalanceAtomic(
-                $pdo,
-                $userId,
-                $payout,
-                $payout,
-                'win',
-                "win:{$gameName}:{$choice}"
-            );
-        }
-
-        respondJson(true, $won ? "You won ₹" . number_format($payout, 2) . "!" : "Bet placed. Better luck next round.", [
-            'won'        => $won,
-            'bet_amount' => $betAmount,
-            'payout'     => $payout,
-            'balance'    => $finalBal,
-            'data'       => [
-                'balance' => $finalBal,
-                'won'     => $won,
-                'payout'  => $payout,
+        respondJson(true, "Account created successfully.", [
+            'user' => [
+                'id'       => $newUserId,
+                'username' => $username,
+                'email'    => $email,
+                'balance'  => 0.0,
             ],
-        ]);
+            'balance' => 0.0,
+        ], 201);
     } catch (\Throwable $e) {
-        respondJson(false, "Bet failed: " . $e->getMessage(), [], 400);
+        error_log("Register error: " . $e->getMessage());
+        $msg = isDebugEnabled() ? "Registration failed: " . $e->getMessage() : "Unable to register right now.";
+        respondJson(false, $msg, [], 500, 'REGISTER_ERROR');
     }
 }
 
-// Withdraw
 if ($action === 'withdraw') {
     requirePostMethod('withdraw');
     $userId = requireAuth($pdo, $inputData);
 
     $withdrawAmount = parsePositiveMoney($inputData, ['withdraw_amount', 'amount']);
-    if ($withdrawAmount < 100) {
-        respondJson(false, "Minimum withdrawal amount is ₹100.", [], 400);
+    if ($withdrawAmount <= 0) {
+        respondJson(false, "Invalid withdrawal amount.", [], 400, 'INVALID_AMOUNT');
     }
 
     try {
@@ -502,7 +403,7 @@ if ($action === 'withdraw') {
             -$withdrawAmount,
             $withdrawAmount,
             'withdraw',
-            'withdrawal_request'
+            'wallet_withdraw'
         );
 
         respondJson(true, "Withdrawal request accepted for ₹" . number_format($withdrawAmount, 2) . ".", [
@@ -512,19 +413,22 @@ if ($action === 'withdraw') {
                 'balance' => $newBalance,
             ],
         ]);
+    } catch (DomainExceptionWithCode $e) {
+        respondJson(false, $e->getMessage(), [], $e->httpStatus, $e->errorCode);
     } catch (\Throwable $e) {
-        respondJson(false, "Withdrawal failed: " . $e->getMessage(), [], 400);
+        error_log("Withdrawal error: " . $e->getMessage());
+        $msg = isDebugEnabled() ? "Withdrawal failed: " . $e->getMessage() : "Withdrawal could not be processed.";
+        respondJson(false, $msg, [], 500, 'WITHDRAW_ERROR');
     }
 }
 
-// Deposit
 if ($action === 'deposit') {
     requirePostMethod('deposit');
     $userId = requireAuth($pdo, $inputData);
 
     $depositAmount = parsePositiveMoney($inputData, ['deposit_amount', 'amount']);
     if ($depositAmount <= 0) {
-        respondJson(false, "Invalid deposit amount.", [], 400);
+        respondJson(false, "Invalid deposit amount.", [], 400, 'INVALID_AMOUNT');
     }
 
     try {
@@ -544,12 +448,15 @@ if ($action === 'deposit') {
                 'balance' => $newBalance,
             ],
         ]);
+    } catch (DomainExceptionWithCode $e) {
+        respondJson(false, $e->getMessage(), [], $e->httpStatus, $e->errorCode);
     } catch (\Throwable $e) {
-        respondJson(false, "Deposit failed: " . $e->getMessage(), [], 400);
+        error_log("Deposit error: " . $e->getMessage());
+        $msg = isDebugEnabled() ? "Deposit failed: " . $e->getMessage() : "Deposit could not be processed.";
+        respondJson(false, $msg, [], 500, 'DEPOSIT_ERROR');
     }
 }
 
-// Bets History & Transactions History (/getBetsHistory -> action: bets_history)
 if ($action === 'bets_history' || $action === 'transactions') {
     $userId = requireAuth($pdo, $inputData);
 
@@ -573,8 +480,8 @@ if ($action === 'bets_history' || $action === 'transactions') {
         ]);
     } catch (\Throwable $e) {
         error_log("History query failed: " . $e->getMessage());
-        respondJson(false, "History unavailable right now.", [], 400);
+        respondJson(false, "History unavailable right now.", [], 500, 'HISTORY_ERROR');
     }
 }
 
-respondJson(false, "Unknown action or route.", [], 400);
+respondJson(false, "Unknown action or route.", [], 400, 'UNKNOWN_ACTION');
