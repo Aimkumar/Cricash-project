@@ -363,9 +363,9 @@ if ($action === 'login') {
 
     try {
         $stmt = $pdo->prepare(
-            "SELECT id, username, email, password_hash, balance FROM users WHERE username = ? OR email = ? LIMIT 1"
+            "SELECT id, username, password_hash, password, balance FROM users WHERE username = ? LIMIT 1"
         );
-        $stmt->execute([$identifier, $identifier]);
+        $stmt->execute([$identifier]);
         $user = $stmt->fetch();
 
         $hash          = (string)($user['password_hash'] ?? '');
@@ -385,8 +385,7 @@ if ($action === 'login') {
             'user' => [
                 'id'       => (int)$user['id'],
                 'username' => (string)$user['username'],
-                'email'    => (string)($user['email'] ?? ''),
-                'balance'  => $balance,
+                    'balance'  => $balance,
             ],
             'balance' => $balance,
         ]);
