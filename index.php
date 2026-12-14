@@ -1,24 +1,6 @@
 <?php
-// Cross-origin HTTPS cookie settings before session_start()
-$isHttps = (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off')
-    || (strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https');
-
-if (PHP_VERSION_ID >= 70300) {
-    session_set_cookie_params([
-        'lifetime' => 0,
-        'path'     => '/',
-        'domain'   => '',
-        'secure'   => $isHttps,
-        'httponly' => true,
-        'samesite' => $isHttps ? 'None' : 'Lax',
-    ]);
-}
-if (session_status() !== PHP_SESSION_ACTIVE) {
-    session_start();
-}
-
 // ============================================================================
-// 1. TRANSPORT & SECURITY LAYER (CORS, JSON Headers, Safe Error Handling)
+// 1. TRANSPORT & PREFLIGHT LAYER (CORS + OPTIONS BEFORE session_start)
 // ============================================================================
 $allowedOriginsEnv = trim((string)(getenv('ALLOWED_ORIGINS') ?: ''));
 $allowedOrigins    = $allowedOriginsEnv !== ''
@@ -41,6 +23,24 @@ header("Vary: Origin");
 if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'OPTIONS') {
     http_response_code(204);
     exit;
+}
+
+// Cross-origin HTTPS cookie settings before session_start()
+$isHttps = (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off')
+    || (strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https');
+
+if (PHP_VERSION_ID >= 70300) {
+    session_set_cookie_params([
+        'lifetime' => 0,
+        'path'     => '/',
+        'domain'   => '',
+        'secure'   => $isHttps,
+        'httponly' => true,
+        'samesite' => $isHttps ? 'None' : 'Lax',
+    ]);
+}
+if (session_status() !== PHP_SESSION_ACTIVE) {
+    session_start();
 }
 
 function respondJson(bool $ok, string $message, array $extra = [], int $statusCode = 200, string $code = ''): void {
@@ -72,7 +72,9 @@ function isDebugEnabled(): bool {
     return strtolower(trim((string)(getenv('APP_DEBUG') ?: 'false'))) === 'true';
 }
 
-// Database Connection (TiDB Cloud + SSL/TLS)
+// ============================================================================
+// 2. DATABASE CONNECTION (TiDB Cloud + SSL/TLS)
+// ============================================================================
 $host    = getenv('DB_HOST') ?: 'localhost';
 $port    = (int)(getenv('DB_PORT') ?: 4000);
 $db      = getenv('DB_NAME') ?: 'test';
@@ -104,7 +106,7 @@ try {
 }
 
 // ============================================================================
-// 2. REQUEST NORMALIZER (JSON + Form POST/GET + Frontend Route Mapping)
+// 3. REQUEST NORMALIZER (JSON + Form POST/GET + Frontend Route Mapping)
 // ============================================================================
 function normalizeRequest(array $get, array $post, string $rawBody, string $requestUri, array $routeMap): array {
     $jsonData = json_decode($rawBody, true);
@@ -132,26 +134,30 @@ function normalizeRequest(array $get, array $post, string $rawBody, string $requ
 }
 
 $routeActionMap = [
-    ''                      => 'status',
-    'api'                   => 'status',
-    'mobile'                => 'mobile_home',
-    'mobile/login'          => 'login',
-    'api/v2/login'          => 'login',
-    'api2/v2/login'         => 'login',
-    'v2/login'              => 'login',
-    'api/login'             => 'login',
-    'login'                 => 'login',
-    'api/v2/register'       => 'register',
-    'api2/v2/register'      => 'register',
-    'register'              => 'register',
-    'api/deposit'           => 'deposit',
-    'deposit'               => 'deposit',
-    'api/withdraw'          => 'withdraw',
-    'withdraw'              => 'withdraw',
-    'getbetshistory'        => 'bets_history',
-    'api/getbetshistory'    => 'bets_history',
-    'transactions'          => 'transactions',
-    'api/transactions'      => 'transactions',
+    ''                       => 'status',
+    'api'                    => 'status',
+    'mobile'                 => 'mobile_home',
+    'mobile/login'           => 'login',
+    'api/v2/login'           => 'login',
+    'api2/v2/login'          => 'login',
+    'v2/login'               => 'login',
+    'api/login'              => 'login',
+    'login'                  => 'login',
+    'api/v2/register'        => 'register',
+    'api2/v2/register'       => 'register',
+    'register'               => 'register',
+    'api/deposit'            => 'deposit',
+    'deposit'                => 'deposit',
+    'api/withdraw'           => 'withdraw',
+    'withdraw'               => 'withdraw',
+    'getbetshistory'         => 'bets_history',
+    'api/getbetshistory'     => 'bets_history',
+    'transactions'           => 'transactions',
+    'api/transactions'       => 'transactions',
+    'getbonusreceived'       => 'bonus_received',
+    'api/getbonusreceived'   => 'bonus_received',
+    'close'                  => 'close_session',
+    'api/close'              => 'close_session',
 ];
 
 $rawBody = file_get_contents('php://input');
@@ -171,7 +177,7 @@ $inputData = $normalized['data'];
 $action    = $normalized['action'];
 
 // ============================================================================
-// 3. AUTH, VALIDATION & LEDGER HELPERS
+// 4. AUTH, VALIDATION & LEDGER HELPERS
 // ============================================================================
 function requirePostMethod(string $actionName): void {
     $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
@@ -180,24 +186,22 @@ function requirePostMethod(string $actionName): void {
     }
 }
 
-function requireAuth(PDO $pdo, array $data): int {
+function requireAuth(PDO $pdo): int {
     $sessionUserId = (int)($_SESSION['user_id'] ?? 0);
-    if ($sessionUserId > 0) {
-        return $sessionUserId;
+    if ($sessionUserId <= 0) {
+        respondJson(false, "Authentication required.", [], 401, 'UNAUTHORIZED');
     }
 
-    $reqUserId = (int)($data['user_id'] ?? 0);
-    if ($reqUserId > 0) {
-        $stmt = $pdo->prepare("SELECT id FROM users WHERE id = ? LIMIT 1");
-        $stmt->execute([$reqUserId]);
-        $row = $stmt->fetch();
-        if ($row) {
-            $_SESSION['user_id'] = (int)$row['id'];
-            return (int)$row['id'];
-        }
+    $stmt = $pdo->prepare("SELECT id FROM users WHERE id = ? LIMIT 1");
+    $stmt->execute([$sessionUserId]);
+    $row = $stmt->fetch();
+
+    if (!$row) {
+        unset($_SESSION['user_id'], $_SESSION['username']);
+        respondJson(false, "Session is no longer valid.", [], 401, 'INVALID_SESSION');
     }
 
-    respondJson(false, "Authentication required.", [], 401, 'UNAUTHORIZED');
+    return (int)$row['id'];
 }
 
 function parsePositiveMoney(array $data, array $keys): float {
@@ -206,7 +210,7 @@ function parsePositiveMoney(array $data, array $keys): float {
             continue;
         }
         $raw = trim((string)$data[$key]);
-        if ($raw === '' || !is_numeric($raw)) {
+        if ($raw === '' || !preg_match('/^\d+(?:\.\d{1,2})?$/', $raw)) {
             continue;
         }
         $amount = round((float)$raw, 2);
@@ -272,7 +276,7 @@ function mutateBalanceAtomic(
 }
 
 // ============================================================================
-// 4. ROUTE HANDLERS
+// 5. ROUTE HANDLERS
 // ============================================================================
 if ($action === 'status') {
     respondJson(true, "Cricash backend is online.", [
@@ -285,6 +289,65 @@ if ($action === 'mobile_home') {
     respondJson(true, "Mobile endpoint ready.", [
         'service' => 'cricash-backend',
         'action'  => 'mobile_home',
+    ]);
+}
+
+if ($action === 'bonus_received') {
+    $sessionUserId = (int)($_SESSION['user_id'] ?? 0);
+    if ($sessionUserId <= 0) {
+        respondJson(true, "No bonus claimed.", [
+            'bonus_received' => false,
+            'bonus'          => 0.0,
+            'data'           => ['bonus_received' => false, 'bonus' => 0.0],
+        ]);
+    }
+
+    try {
+        $stmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) AS total_bonus FROM transactions WHERE user_id = ? AND type = 'bonus'"
+        );
+        $stmt->execute([$sessionUserId]);
+        $row        = $stmt->fetch();
+        $totalBonus = round((float)($row['total_bonus'] ?? 0), 2);
+
+        respondJson(true, "Bonus status fetched.", [
+            'bonus_received' => $totalBonus > 0,
+            'bonus'          => $totalBonus,
+            'data'           => [
+                'bonus_received' => $totalBonus > 0,
+                'bonus'          => $totalBonus,
+            ],
+        ]);
+    } catch (\Throwable $e) {
+        error_log("Bonus status query failed: " . $e->getMessage());
+        respondJson(true, "Bonus status unavailable.", [
+            'bonus_received' => false,
+            'bonus'          => 0.0,
+            'data'           => ['bonus_received' => false, 'bonus' => 0.0],
+        ]);
+    }
+}
+
+if ($action === 'close_session') {
+    $_SESSION = [];
+    if (ini_get('session.use_cookies')) {
+        $params = session_get_cookie_params();
+        setcookie(
+            session_name(),
+            '',
+            time() - 42000,
+            $params['path'] ?: '/',
+            $params['domain'] ?: '',
+            (bool)$params['secure'],
+            (bool)$params['httponly']
+        );
+    }
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_destroy();
+    }
+
+    respondJson(true, "Session closed.", [
+        'closed' => true,
     ]);
 }
 
@@ -305,7 +368,7 @@ if ($action === 'login') {
         $stmt->execute([$identifier, $identifier]);
         $user = $stmt->fetch();
 
-        $hash = (string)($user['password_hash'] ?? '');
+        $hash          = (string)($user['password_hash'] ?? '');
         $validPassword = $user && $hash !== '' && password_verify($password, $hash);
 
         if (!$validPassword) {
@@ -389,7 +452,7 @@ if ($action === 'register') {
 
 if ($action === 'withdraw') {
     requirePostMethod('withdraw');
-    $userId = requireAuth($pdo, $inputData);
+    $userId = requireAuth($pdo);
 
     $withdrawAmount = parsePositiveMoney($inputData, ['withdraw_amount', 'amount']);
     if ($withdrawAmount <= 0) {
@@ -424,7 +487,7 @@ if ($action === 'withdraw') {
 
 if ($action === 'deposit') {
     requirePostMethod('deposit');
-    $userId = requireAuth($pdo, $inputData);
+    $userId = requireAuth($pdo);
 
     $depositAmount = parsePositiveMoney($inputData, ['deposit_amount', 'amount']);
     if ($depositAmount <= 0) {
@@ -458,7 +521,7 @@ if ($action === 'deposit') {
 }
 
 if ($action === 'bets_history' || $action === 'transactions') {
-    $userId = requireAuth($pdo, $inputData);
+    $userId = requireAuth($pdo);
 
     try {
         if ($action === 'bets_history') {
