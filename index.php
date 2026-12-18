@@ -129,149 +129,107 @@ $normalized = normalizeRequest(
 $inputData = $normalized['data'];
 $action    = $normalized['action'];
 
-$availableGames = [
-    'cricket_bet'  => ['label' => 'Cricket Bet', 'multiplier' => 2.0],
-    'dragon_tiger' => ['label' => 'Dragon Tiger', 'multiplier' => 2.0],
-];
+// ============================================================================
+// 3. AUTH & REQUEST HELPERS (Bearer Token + Constant-Time DB Match)
+// ============================================================================
+function extractBearerToken(): string {
+    $headers = [];
+    if (function_exists('getallheaders')) {
+        $rawHeaders = getallheaders();
+        if (is_array($rawHeaders)) {
+            $headers = array_change_key_case($rawHeaders, CASE_LOWER);
+        }
+    }
 
-function requirePostMethod(string $actionName): void {
+    $auth = $headers['authorization']
+        ?? $_SERVER['HTTP_AUTHORIZATION']
+        ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
+        ?? '';
+
+    if (!preg_match('/^\s*Bearer\s+(.+?)\s*$/i', (string)$auth, $m)) {
+        return '';
+    }
+
+    return trim($m[1]);
+}
+
+function requireAuth(PDO $pdo, array $inputData = []): int {
+    $token = extractBearerToken();
+
+    if ($token === '') {
+        $token = trim((string)($inputData['api_token'] ?? $inputData['token'] ?? ''));
+    }
+
+    if ($token !== '') {
+        $stmt = $pdo->prepare('SELECT id, api_token FROM users WHERE api_token = ? LIMIT 1');
+        $stmt->execute([$token]);
+        $user = $stmt->fetch();
+
+        $dbToken = trim((string)($user['api_token'] ?? ''));
+        if ($user && $dbToken !== '' && hash_equals($dbToken, $token)) {
+            return (int)$user['id'];
+        }
+
+        error_log('Auth failed: token_len=' . strlen($token) . ' db_len=' . strlen($dbToken));
+        respondJson(false, 'Unauthorized. Login or send a valid token.', [], 401);
+    }
+
+    if (!empty($_SESSION['user_id'])) {
+        return (int)$_SESSION['user_id'];
+    }
+
+    respondJson(false, 'Unauthorized. Login or send a valid token.', [], 401);
+}
+
+function requirePostMethod(string $action): void {
     if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'POST') {
-        respondJson(false, "Use POST method for {$actionName}.", [], 405);
+        respondJson(false, "Method not allowed for {$action}. Use POST.", [], 405);
     }
 }
 
 function parsePositiveMoney(array $data, array $keys): float {
     foreach ($keys as $key) {
-        if (array_key_exists($key, $data) && $data[$key] !== '' && $data[$key] !== null) {
-            if (!is_numeric($data[$key])) {
-                return 0.00;
+        if (isset($data[$key]) && is_numeric($data[$key])) {
+            $val = (float)$data[$key];
+            if ($val > 0) {
+                return round($val, 2);
             }
-            return round((float)$data[$key], 2);
         }
     }
-    return 0.00;
-}
-
-// ============================================================================
-// 3. AUTH & GUARD LAYER (Bearer Token / Session + requireAuth)
-// ============================================================================
-function hasColumn(PDO $pdo, string $table, string $column): bool {
-    static $cache = [];
-    $key = $table . '.' . $column;
-    if (isset($cache[$key])) {
-        return $cache[$key];
-    }
-    try {
-        $stmt = $pdo->prepare("SHOW COLUMNS FROM `$table` LIKE ?");
-        $stmt->execute([$column]);
-        $cache[$key] = (bool)$stmt->fetch();
-    } catch (\Throwable $e) {
-        $cache[$key] = false;
-    }
-    return $cache[$key];
-}
-
-function getBearerToken(): string {
-    $authHeader = $_SERVER['HTTP_AUTHORIZATION']
-        ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
-        ?? '';
-    if (preg_match('/Bearer\s+(\S+)/i', $authHeader, $matches)) {
-        return trim($matches[1]);
-    }
-    return '';
-}
-
-function resolveAuthenticatedUserId(PDO $pdo, array $inputData): int {
-    $hasTokenCol = hasColumn($pdo, 'users', 'api_token');
-
-    $bearer = getBearerToken();
-    if ($bearer !== '' && $hasTokenCol) {
-        $stmt = $pdo->prepare('SELECT id FROM users WHERE api_token = ? LIMIT 1');
-        $stmt->execute([$bearer]);
-        $row = $stmt->fetch();
-        if ($row) {
-            return (int)$row['id'];
-        }
-    }
-
-    if (!empty($inputData['token']) && $hasTokenCol) {
-        $stmt = $pdo->prepare('SELECT id FROM users WHERE api_token = ? LIMIT 1');
-        $stmt->execute([trim((string)$inputData['token'])]);
-        $row = $stmt->fetch();
-        if ($row) {
-            return (int)$row['id'];
-        }
-    }
-
-    if (isset($_SESSION['user_id']) && (int)$_SESSION['user_id'] > 0) {
-        return (int)$_SESSION['user_id'];
-    }
-
-    return 0;
-}
-
-function requireAuth(PDO $pdo, array $inputData): int {
-    $userId = resolveAuthenticatedUserId($pdo, $inputData);
-    if ($userId <= 0) {
-        respondJson(false, 'Unauthorized. Login or send a valid token.', [], 401);
-    }
-    return $userId;
-}
-
-// ============================================================================
-// 4. DOMAIN & LEDGER SERVICE LAYER (Atomic FOR UPDATE + Transactions Log)
-// ============================================================================
-function logTransactionSafe(
-    PDO $pdo,
-    int $userId,
-    string $type,
-    float $amount,
-    float $balanceAfter,
-    string $meta = ''
-): void {
-    try {
-        $stmt = $pdo->prepare(
-            'INSERT INTO transactions (user_id, type, amount, balance_after, meta) VALUES (?, ?, ?, ?, ?)'
-        );
-        $stmt->execute([$userId, $type, $amount, $balanceAfter, $meta]);
-    } catch (\Throwable $e) {
-        error_log('Transaction log skipped/failed: ' . $e->getMessage());
-    }
+    return 0.0;
 }
 
 function mutateBalanceAtomic(
     PDO $pdo,
     int $userId,
-    float $deltaAmount,
-    float $minRequiredBefore,
-    string $txType,
-    float $txAmount,
-    string $txMeta
+    float $delta,
+    float $minBalanceRequired,
+    string $type,
+    float $amount,
+    string $meta
 ): float {
     $pdo->beginTransaction();
     try {
         $stmt = $pdo->prepare('SELECT balance FROM users WHERE id = ? FOR UPDATE');
         $stmt->execute([$userId]);
-        $user = $stmt->fetch();
-
-        if (!$user) {
+        $row = $stmt->fetch();
+        if (!$row) {
             throw new \RuntimeException('User not found.');
         }
 
-        $currentBalance = round((float)$user['balance'], 2);
-        if ($currentBalance < $minRequiredBefore) {
+        $currentBalance = (float)$row['balance'];
+        if ($delta < 0 && $currentBalance < $minBalanceRequired) {
             throw new \RuntimeException('Insufficient balance.');
         }
 
-        $newBalance = round($currentBalance + $deltaAmount, 2);
-        if ($newBalance < 0) {
-            throw new \RuntimeException('Insufficient balance.');
-        }
-
+        $newBalance = round($currentBalance + $delta, 2);
         $upd = $pdo->prepare('UPDATE users SET balance = ? WHERE id = ?');
         $upd->execute([$newBalance, $userId]);
 
-        logTransactionSafe($pdo, $userId, $txType, $txAmount, $newBalance, $txMeta);
+        $ins = $pdo->prepare(
+            'INSERT INTO transactions (user_id, type, amount, balance_after, meta) VALUES (?, ?, ?, ?, ?)'
+        );
+        $ins->execute([$userId, $type, $amount, $newBalance, $meta]);
 
         $pdo->commit();
         return $newBalance;
@@ -284,11 +242,9 @@ function mutateBalanceAtomic(
 }
 
 // ============================================================================
-// 5. ACTION DISPATCHER
+// 4. ROUTES
 // ============================================================================
-
-// Status / Mobile Home
-if ($action === 'status' || $action === 'ping' || $action === 'mobile_home') {
+if ($action === 'status' || $action === 'mobile_home') {
     respondJson(true, 'Cricash API ready.', [
         'routes' => [
             '/mobile',
@@ -302,55 +258,10 @@ if ($action === 'status' || $action === 'ping' || $action === 'mobile_home') {
             '/mobile/deposit',
             '/mobile/logout',
         ],
-        'actions' => ['login', 'register', 'profile', 'balance', 'games', 'play_game', 'withdraw', 'transactions', 'deposit', 'logout'],
-        'games'   => $availableGames,
     ]);
 }
 
-// Register
-if ($action === 'register') {
-    requirePostMethod('register');
-
-    $username = trim((string)($inputData['username'] ?? ''));
-    $password = (string)($inputData['password'] ?? '');
-
-    if ($username === '' || strlen($password) < 4) {
-        respondJson(false, 'Username and password (min 4 chars) are required.', [], 400);
-    }
-
-    $chk = $pdo->prepare('SELECT id FROM users WHERE username = ? LIMIT 1');
-    $chk->execute([$username]);
-    if ($chk->fetch()) {
-        respondJson(false, 'Username already exists.', [], 409);
-    }
-
-    $hash        = password_hash($password, PASSWORD_DEFAULT);
-    $hasTokenCol = hasColumn($pdo, 'users', 'api_token');
-    $token       = $hasTokenCol ? bin2hex(random_bytes(32)) : null;
-
-    if ($hasTokenCol) {
-        $ins = $pdo->prepare('INSERT INTO users (username, password, balance, api_token) VALUES (?, ?, 0.00, ?)');
-        $ins->execute([$username, $hash, $token]);
-    } else {
-        $ins = $pdo->prepare('INSERT INTO users (username, password, balance) VALUES (?, ?, 0.00)');
-        $ins->execute([$username, $hash]);
-    }
-
-    $newId = (int)$pdo->lastInsertId();
-    session_regenerate_id(true);
-    $_SESSION['user_id'] = $newId;
-
-    respondJson(true, 'Registration successful.', [
-        'user' => [
-            'id'       => $newId,
-            'username' => $username,
-            'balance'  => 0.00,
-        ],
-        'token' => $token,
-    ], 201);
-}
-
-// Login (with lazy hash migration into password_hash column)
+// Login (generates 64-char api_token and saves it to users.api_token)
 if ($action === 'login') {
     requirePostMethod('login');
 
@@ -361,176 +272,67 @@ if ($action === 'login') {
         respondJson(false, 'Username and password are required.', [], 400);
     }
 
-    $hasHashCol = hasColumn($pdo, 'users', 'password_hash');
-
-    if ($hasHashCol) {
-        $stmt = $pdo->prepare('SELECT id, username, password, password_hash, balance FROM users WHERE username = ? LIMIT 1');
-    } else {
-        $stmt = $pdo->prepare('SELECT id, username, password, balance FROM users WHERE username = ? LIMIT 1');
-    }
+    $stmt = $pdo->prepare(
+        'SELECT id, username, balance, password, password_hash FROM users WHERE username = ? LIMIT 1'
+    );
     $stmt->execute([$username]);
-    $userData = $stmt->fetch();
+    $user = $stmt->fetch();
 
-    if (!$userData) {
-        respondJson(false, 'Invalid username or password.', [], 401);
+    $hash = (string)($user['password_hash'] ?? '');
+    if ($hash === '' || !is_string($user['password_hash'])) {
+        $hash = (string)($user['password'] ?? '');
     }
 
-    $storedHash = $hasHashCol ? trim((string)($userData['password_hash'] ?? '')) : '';
-    $plainPass  = (string)($userData['password'] ?? '');
-    $userId     = (int)$userData['id'];
-    $isValid    = false;
-
-    if ($storedHash !== '') {
-        $isValid = password_verify($password, $storedHash);
-    } elseif ($plainPass !== '' && hash_equals($plainPass, $password)) {
-        $isValid = true;
-        if ($hasHashCol) {
-            $newHash  = password_hash($password, PASSWORD_DEFAULT);
-            $saveHash = $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?');
-            $saveHash->execute([$newHash, $userId]);
+    $validPassword = false;
+    if ($user && $hash !== '') {
+        if (str_starts_with($hash, '$2y$') || str_starts_with($hash, '$2a$') || str_starts_with($hash, '$argon2')) {
+            $validPassword = password_verify($password, $hash);
+        } else {
+            $validPassword = hash_equals($hash, $password);
         }
     }
 
-    if (!$isValid) {
+    if (!$user || !$validPassword) {
         respondJson(false, 'Invalid username or password.', [], 401);
     }
 
-    session_regenerate_id(true);
-    $_SESSION['user_id'] = $userId;
+    $apiToken = bin2hex(random_bytes(32));
+    $upd = $pdo->prepare('UPDATE users SET api_token = ? WHERE id = ?');
+    $upd->execute([$apiToken, (int)$user['id']]);
 
-    $token = null;
-    if (hasColumn($pdo, 'users', 'api_token')) {
-        $token = bin2hex(random_bytes(32));
-        $upd   = $pdo->prepare('UPDATE users SET api_token = ? WHERE id = ?');
-        $upd->execute([$token, $userId]);
-    }
+    $_SESSION['user_id'] = (int)$user['id'];
 
     respondJson(true, 'Login successful.', [
-        'user' => [
-            'id'       => $userId,
-            'username' => $userData['username'],
-            'balance'  => round((float)$userData['balance'], 2),
+        'token' => $apiToken,
+        'user'  => [
+            'id'       => (int)$user['id'],
+            'username' => (string)$user['username'],
+            'balance'  => (float)$user['balance'],
         ],
-        'token' => $token,
     ]);
 }
 
-// Logout
+// Logout (clears api_token and session)
 if ($action === 'logout') {
-    $uid = resolveAuthenticatedUserId($pdo, $inputData);
-    if ($uid > 0 && hasColumn($pdo, 'users', 'api_token')) {
-        $stmt = $pdo->prepare('UPDATE users SET api_token = NULL WHERE id = ?');
-        $stmt->execute([$uid]);
-    }
+    $userId = requireAuth($pdo, $inputData);
+    $upd = $pdo->prepare('UPDATE users SET api_token = NULL WHERE id = ?');
+    $upd->execute([$userId]);
     $_SESSION = [];
-    if (session_status() === PHP_SESSION_ACTIVE) {
-        session_destroy();
-    }
-    respondJson(true, 'Logged out successfully.');
+    respondJson(true, 'Logged out.');
 }
 
-// Profile / Balance / Me
-if ($action === 'profile' || $action === 'balance' || $action === 'me') {
+if ($action === 'profile') {
     $userId = requireAuth($pdo, $inputData);
-
-    $stmt = $pdo->prepare('SELECT id, username, balance FROM users WHERE id = ? LIMIT 1');
+    $stmt = $pdo->prepare('SELECT id, username, balance, created_at FROM users WHERE id = ? LIMIT 1');
     $stmt->execute([$userId]);
-    $u = $stmt->fetch();
-
-    if (!$u) {
+    $user = $stmt->fetch();
+    if (!$user) {
         respondJson(false, 'User not found.', [], 404);
     }
-
-    respondJson(true, 'Profile and balance fetched.', [
-        'user' => [
-            'id'       => (int)$u['id'],
-            'username' => $u['username'],
-            'balance'  => round((float)$u['balance'], 2),
-        ],
-        'games' => $availableGames,
-    ]);
+    respondJson(true, 'Profile fetched.', ['user' => $user]);
 }
 
-// Games List
-if ($action === 'games') {
-    respondJson(true, 'Available games fetched.', [
-        'games' => $availableGames,
-    ]);
-}
-
-// Play Game / Betting
-if ($action === 'play_game') {
-    requirePostMethod('play_game');
-    $userId = requireAuth($pdo, $inputData);
-
-    $betAmount   = parsePositiveMoney($inputData, ['bet_amount', 'amount']);
-    $rawGameKey  = strtolower(trim((string)($inputData['game_type'] ?? ($inputData['game'] ?? 'cricket_bet'))));
-    $safeGameKey = preg_replace('/[^a-z0-9_-]/', '', $rawGameKey);
-    if ($safeGameKey === '') {
-        $safeGameKey = 'cricket_bet';
-    }
-
-    $gameResult = strtolower(trim((string)($inputData['game_result'] ?? ($inputData['result'] ?? ''))));
-
-    if (isset($availableGames[$safeGameKey])) {
-        $gameName   = $availableGames[$safeGameKey]['label'];
-        $multiplier = (float)$availableGames[$safeGameKey]['multiplier'];
-    } else {
-        $gameName   = ucwords(str_replace(['_', '-'], ' ', $safeGameKey));
-        $multiplier = isset($inputData['multiplier']) && is_numeric($inputData['multiplier']) && (float)$inputData['multiplier'] > 0
-            ? min(10.0, round((float)$inputData['multiplier'], 2))
-            : 2.0;
-    }
-
-    if ($betAmount <= 0) {
-        respondJson(false, 'Invalid bet amount.', [], 400);
-    }
-
-    if ($gameResult !== 'win' && $gameResult !== 'loss') {
-        respondJson(false, "Invalid game result. Use 'win' or 'loss'.", [], 400);
-    }
-
-    try {
-        if ($gameResult === 'loss') {
-            $newBalance   = mutateBalanceAtomic(
-                $pdo,
-                $userId,
-                -$betAmount,
-                $betAmount,
-                'bet_loss',
-                $betAmount,
-                $safeGameKey
-            );
-            $payoutAmount = 0.00;
-            $msg          = "$gameName loss: ₹" . number_format($betAmount, 2) . ' deducted.';
-        } else {
-            $payoutAmount = round($betAmount * $multiplier, 2);
-            $newBalance   = mutateBalanceAtomic(
-                $pdo,
-                $userId,
-                $payoutAmount,
-                $betAmount,
-                'bet_win',
-                $payoutAmount,
-                $safeGameKey . ' (bet:' . $betAmount . ')'
-            );
-            $msg          = "$gameName win: ₹" . number_format($payoutAmount, 2) . ' credited.';
-        }
-
-        respondJson(true, $msg, [
-            'game'          => $safeGameKey,
-            'game_name'     => $gameName,
-            'result'        => $gameResult,
-            'bet_amount'    => $betAmount,
-            'payout_amount' => $payoutAmount,
-            'balance'       => $newBalance,
-        ]);
-    } catch (\Throwable $e) {
-        respondJson(false, 'Game error: ' . $e->getMessage(), [], 400);
-    }
-}
-
-// Withdrawal (Min ₹100)
+// Withdraw
 if ($action === 'withdraw') {
     requirePostMethod('withdraw');
     $userId = requireAuth($pdo, $inputData);
